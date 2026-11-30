@@ -65,27 +65,28 @@ CAV_L2, CAV_W2, CAV_Z0 = 230.0, 90.0, 10.0      # inner cavity (battery bay)
 
 NECK_P0 = Vector((210.0, 0.0, 45.0))            # neck axis start (buried in the box)
 NECK_ANGLE = math.radians(60.0)                 # rise above horizontal
-NECK_LEN = 390.0
-NECK_HX, NECK_HY, NECK_R = 24.0, 22.0, 5.0      # half sizes of the square tube, edge radius
+NECK_LEN = 430.0
+NECK_HX, NECK_HY = 18.0, 17.0                   # half sizes of the square tube
 NECK_D = Vector((math.cos(NECK_ANGLE), 0.0, math.sin(NECK_ANGLE)))
 NECK_M = Vector((math.sin(NECK_ANGLE), 0.0, -math.cos(NECK_ANGLE)))   # lower-face normal
 NECK_T = NECK_P0 + NECK_LEN * NECK_D
 
 HEAD_X0, HEAD_X1 = NECK_T.x - 35.0, NECK_T.x + 62.0   # head block (steering head)
-HEAD_TOP, HEAD_BOT, HEAD_HY = NECK_T.z + 25.0, NECK_T.z - 70.0, 22.6
+HEAD_TOP, HEAD_BOT, HEAD_HY = NECK_T.z + 25.0, NECK_T.z - 70.0, 25.0
+CAST_EDGE = 3.5             # edge rounding of the neck + head casting
+TAPER = 110.0               # length over which the casting narrows from head to neck width
 BORE_X, BORE_R = NECK_T.x + 24.0, 17.5
 CBORE_R, CBORE_D = 21.0, 5.0
 
 PLATE_PIVOT = Vector((-L2, 0.0, FL_Z0))      # rear bracket top plate (tilted up 18 deg)
 PLATE_TILT = math.radians(18.0)
 PLATE_LEN, PLATE_HY, PLATE_T = 90.0, 74.0, 5.0
-CHEEK_Y0, CHEEK_Y1 = 66.0, 72.0                 # rear bracket side cheeks
 
 FLANGE_HOLES = ([(x, s * 97.0) for x in (-160, -80, 0, 80, 160) for s in (-1, 1)]
                 + [(s * 237.0, t * 96.0) for s in (-1, 1) for t in (-1, 1)]
                 + [(s * 237.0, t * 48.0) for s in (-1, 1) for t in (-1, 1)])
 
-BLACK = (0.020, 0.020, 0.022)          # linear base colour of the anodised aluminium
+BLACK = (0.022, 0.022, 0.024)          # linear base colour of the anodised aluminium
 
 # --------------------------------------------------------------------------------------------
 # Geometry helpers
@@ -231,6 +232,18 @@ def apply_boolean(target, operand, operation, self_intersect=False):
     old = target.data
     target.data = new_me
     bpy.data.meshes.remove(old)
+    if "--debug" in argv:
+        bm = bmesh.new()
+        bm.from_mesh(operand.data)
+        op_open = sum(1 for e in bm.edges if len(e.link_faces) != 2)
+        bm.free()
+        bm = bmesh.new()
+        bm.from_mesh(new_me)
+        print(f"DEBUG {operation} {operand.name}: operand open {op_open}, result open "
+              f"{sum(1 for e in bm.edges if len(e.link_faces) != 2)}", flush=True)
+        for e in [e for e in bm.edges if len(e.link_faces) != 2][:8]:
+            print("   ", len(e.link_faces), [tuple(round(c, 2) for c in v.co) for v in e.verts])
+        bm.free()
     bpy.data.objects.remove(operand)
 
 
@@ -293,25 +306,95 @@ def neck_face_point(s, off):
     return (p.x, p.z)
 
 
-def head_profile():
-    off = NECK_HX + 0.6                     # the cast head sleeves over the tube
-    # where the head's flat bottom meets the neck's lower face, and its back meets the upper face
+def casting_axis_s(x, z):
+    """Distance along the neck axis of a point (x, z)."""
+    return (x - NECK_P0.x) * NECK_D.x + (z - NECK_P0.z) * NECK_D.z
+
+
+def add_casting(bm_target):
+    """Neck and steering head as one casting: one side profile (XZ) with concave fillets where
+    the tube runs into the head, extruded across Y, then narrowed smoothly from the head's width
+    to the tube's width just below the fillets (no sleeve, no seam)."""
+    off = NECK_HX
     s_low = (HEAD_BOT - NECK_P0.z - off * NECK_M.z) / NECK_D.z
     s_up = (HEAD_X0 - NECK_P0.x + off * NECK_M.x) / NECK_D.x
-    s_end = s_low - 40.0
-    pts = [(HEAD_X0, HEAD_TOP), (HEAD_X1, HEAD_TOP), (HEAD_X1, HEAD_BOT),
-           neck_face_point(s_low, off), neck_face_point(s_end, off),
-           neck_face_point(s_end, -off), neck_face_point(s_up, -off)]
-    radii = [5.0, 7.0, 14.0, 34.0, 0.0, 0.0, 14.0]
-    return fillet_polygon(pts, radii, seg=6)
+    r_low, r_up = 44.0, 22.0
+    t_low = r_low / math.tan(math.radians(62.5))       # tangent lengths of the two fillets
+    t_up = r_up / math.tan(math.radians(75.0))
+    s_j = min(s_low - t_low, s_up - t_up) - 2.0        # the casting is full width above this
+    dense = [s_j - TAPER + TAPER * k / 16.0 for k in range(17)]
+    lower = [neck_face_point(0.0, off)] + [neck_face_point(v, off) for v in dense]
+    upper = [neck_face_point(v, -off) for v in reversed(dense)] + [neck_face_point(0.0, -off)]
+    pts = lower + [neck_face_point(s_low, off), (HEAD_X1, HEAD_BOT), (HEAD_X1, HEAD_TOP),
+                   (HEAD_X0, HEAD_TOP), neck_face_point(s_up, -off)] + upper
+    radii = [0.0] * len(lower) + [r_low, 14.0, 7.0, 5.0, r_up] + [0.0] * len(upper)
+    outline = fillet_polygon(pts, radii, seg=8)
+
+    bm = bmesh.new()
+    vs = [bm.verts.new((p[0], -HEAD_HY, p[1])) for p in outline]
+    bm.faces.new(vs)
+    key = {(round(v.co.x, 4), round(v.co.z, 4)): v for v in vs}
+    for v in dense:                                    # split the cap across the tube
+        a = key[tuple(round(c, 4) for c in neck_face_point(v, off))]
+        b = key[tuple(round(c, 4) for c in neck_face_point(v, -off))]
+        bmesh.ops.connect_verts(bm, verts=[a, b])
+    res = bmesh.ops.extrude_face_region(bm, geom=list(bm.faces))
+    moved = [g for g in res["geom"] if isinstance(g, bmesh.types.BMVert)]
+    bmesh.ops.translate(bm, verts=moved, vec=(0.0, 2 * HEAD_HY, 0.0))
+    for v in bm.verts:                                 # narrow towards the tube
+        t = (casting_axis_s(v.co.x, v.co.z) - (s_j - TAPER)) / TAPER
+        t = min(max(t, 0.0), 1.0)
+        t = t * t * (3 - 2 * t)
+        v.co.y *= (NECK_HY + (HEAD_HY - NECK_HY) * t) / HEAD_HY
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    caps = {f for f in bm.faces if abs(f.normal.y) > 0.7}
+    edges = [e for e in bm.edges if sum(1 for f in e.link_faces if f in caps) == 1]
+    bmesh.ops.bevel(bm, geom=edges, offset=CAST_EDGE, offset_type="OFFSET", segments=3,
+                    profile=0.5, affect="EDGES", clamp_overlap=True)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.05)     # bevel leftovers in tight arcs
+    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=0.05)
+    bmesh.ops.triangulate(bm, faces=bm.faces)
+    me = bpy.data.meshes.new("tmp")
+    bm.to_mesh(me)
+    bm.free()
+    bm_target.from_mesh(me)
+    bpy.data.meshes.remove(me)
 
 
-def cheek_profile():
-    front = plate_xform() @ Vector((8.0, 0.0, PLATE_T / 2))
-    back = plate_xform() @ Vector((-PLATE_LEN + 2.0, 0.0, PLATE_T / 2))
-    pts = [(front.x, front.z), (back.x, back.z), (back.x - 2.0, FL_Z0 + 4.0), (-L2 - 62.0, 4.0),
-           (front.x, 4.0)]
-    return fillet_polygon(pts, [0.0, 3.0, 6.0, 12.0, 0.0], seg=5)
+SHEET, BEND_R = 4.0, 5.0    # rear bracket: sheet thickness and inner bend radius
+
+
+def add_bracket_channel(bm):
+    """Rear bracket bent from one sheet: top plate and two cheeks joined by rounded bends.
+    Built as a U-channel in the plate's frame (polygon in YZ, swept along X), trimmed later."""
+    hy, top = PLATE_HY, PLATE_T
+    ro, ri = BEND_R + SHEET, BEND_R
+    depth = -160.0
+    right = [(hy, depth)]
+    for k in range(9):                               # outer bend, from the side up to the top
+        a = math.radians(90.0 * k / 8)
+        right.append((hy - ro + ro * math.cos(a), top - ro + ro * math.sin(a)))
+    left = [(-y, z) for y, z in reversed(right)]
+    inner_r = []
+    for k in range(9):                               # inner bend, from the top down to the side
+        a = math.radians(90.0 - 90.0 * k / 8)
+        inner_r.append((hy - ro + ri * math.cos(a), top - ro + ri * math.sin(a)))
+    inner_r.append((hy - SHEET, depth))
+    inner_l = [(-y, z) for y, z in reversed(inner_r)]
+    outline = right + left + inner_l + inner_r
+    extrude_profile(bm, outline, -PLATE_LEN - 10.0, 14.0, 0.0, along_x=True)
+    bmesh.ops.transform(bm, matrix=plate_xform(), verts=bm.verts)
+
+
+def add_bracket_trim(bm):
+    """Side outline of the bracket (XZ prism across Y): what is kept of the channel."""
+    front = plate_xform() @ Vector((8.0, 0.0, PLATE_T + 30.0))
+    back = plate_xform() @ Vector((-PLATE_LEN, 0.0, PLATE_T + 30.0))
+    edge = plate_xform() @ Vector((-PLATE_LEN, 0.0, -2.0))
+    pts = [(front.x, front.z), (back.x, back.z), (edge.x, edge.z), (edge.x + 2.0, FL_Z0 - 4.0),
+           (-L2 - 62.0, 4.0), (front.x, 4.0)]
+    outline = fillet_polygon(pts, [0.0, 0.0, 0.0, 6.0, 12.0, 0.0], seg=5)
+    extrude_profile(bm, outline, -PLATE_HY - 20.0, PLATE_HY + 20.0, 0.0)
 
 
 def rib_profile(side):
@@ -328,16 +411,13 @@ def build_frame():
     parts = [
         ("bottom", lambda bm: slab(bm, BP_L2, BP_W2, 10.0, 0.0, BP_Z1, 1.5, 6)),
         ("flange", lambda bm: slab(bm, FL_L2, FL_W2, 10.0, FL_Z0, FL_Z1, 1.5, 6)),
-        ("neck", lambda bm: add_lathe(bm, NECK_HX, NECK_HY, NECK_R, [(0.0, 0.0),
-                                      (NECK_LEN, 0.0)], 4, neck_xform())),
-        ("head", lambda bm: extrude_profile(bm, head_profile(), -HEAD_HY, HEAD_HY, 3.5, 3)),
-        ("plate", lambda bm: slab(bm, PLATE_LEN / 2 + 4, PLATE_HY, 5.0, 0.0, PLATE_T, 1.2, 4,
-                                  plate_xform(), offset=(-PLATE_LEN / 2 + 4, 0.0), seg=2)),
-        ("cheekL", lambda bm: extrude_profile(bm, cheek_profile(), CHEEK_Y0, CHEEK_Y1, 1.2)),
-        ("cheekR", lambda bm: extrude_profile(bm, cheek_profile(), -CHEEK_Y1, -CHEEK_Y0, 1.2)),
+        ("casting", add_casting),
     ]
     for name, fn in parts:
-        apply_boolean(frame, shape(name, fn), "UNION")
+        apply_boolean(frame, shape(name, fn), "UNION", self_intersect=(name == "casting"))
+    bracket = shape("bracket", add_bracket_channel)
+    apply_boolean(bracket, shape("trim", add_bracket_trim), "INTERSECT")
+    apply_boolean(frame, bracket, "UNION")
 
     def cavity(bm):
         e = 4.0
@@ -362,7 +442,7 @@ def build_frame():
         cylinder(bm, BORE_X, 0.0, BORE_R, HEAD_BOT - 40.0, HEAD_TOP + 5.0, 32)
         cylinder(bm, BORE_X, 0.0, CBORE_R, HEAD_TOP - CBORE_D, HEAD_TOP + 5.0, 32)
         # cable pass from the battery bay into the neck
-        add_lathe(bm, 9.0, 8.0, 3.0, [(0.0, 0.0), (150.0, 0.0)], 3, neck_xform())
+        add_lathe(bm, 7.0, 7.0, 3.0, [(0.0, 0.0), (150.0, 0.0)], 3, neck_xform())
         # rear bracket: holes in the top plate and in the cheeks
         for lx, ly, r in [(-12, 60, 3.2), (-12, -60, 3.2), (-78, 60, 3.2), (-78, -60, 3.2),
                           (-45, 9, 1.7), (-45, -9, 1.7), (-24, 0, 1.7)]:
@@ -456,7 +536,7 @@ def surface_nodes(nt, look):
     ln(geo.outputs["Normal"], dot.inputs[1])
     edge = n.new("ShaderNodeMapRange")            # dot 1 -> 0 (flat), dot 0.8 -> 1 (edge)
     edge.inputs["From Min"].default_value = 1.0
-    edge.inputs["From Max"].default_value = 0.85
+    edge.inputs["From Max"].default_value = 0.92
     ln(dot.outputs["Value"], edge.inputs["Value"])
 
     def math_node(op, *vals, clamp=False):
@@ -502,9 +582,9 @@ def surface_nodes(nt, look):
 
 
 LOOKS = {
-    "Frame": dict(base=BLACK, edge=(0.075, 0.075, 0.08), rough=0.33, brush_rough=0.14,
-                  brush_col=0.25, brush_scale=(6.0, 900.0, 900.0), ao_dist=0.025, ao_floor=0.35,
-                  bevel=0.0012, edge_polish=0.12, bump=0.06, metal=0.0, size=1024),
+    "Frame": dict(base=BLACK, edge=(0.16, 0.16, 0.17), rough=0.27, brush_rough=0.16,
+                  brush_col=0.3, brush_scale=(5.0, 1400.0, 1400.0), ao_dist=0.025, ao_floor=0.35,
+                  bevel=0.0018, edge_polish=0.15, bump=0.10, metal=0.55, size=1024),
     "HeadBushing": dict(base=(0.012, 0.012, 0.013), edge=(0.03, 0.03, 0.032), rough=0.22,
                         brush_rough=0.02, brush_col=0.0, brush_scale=(60.0, 60.0, 60.0),
                         ao_dist=0.01, ao_floor=0.4, bevel=0.0004, edge_polish=0.05, bump=0.0,
@@ -684,9 +764,12 @@ def setup_render_scene():
     ct.links.new(rl.outputs["Image"], over.inputs[2])
     ct.links.new(over.outputs["Image"], comp.inputs["Image"])
 
-    def area(name, loc, size, energy, color=(1, 1, 1)):
+    def area(name, loc, size, energy, color=(1, 1, 1), size_y=None):
         light = bpy.data.lights.new(name, "AREA")
         light.size = size
+        if size_y:
+            light.shape = "RECTANGLE"
+            light.size_y = size_y
         light.energy = energy
         light.color = color
         ob = bpy.data.objects.new(name, light)
@@ -699,6 +782,9 @@ def setup_render_scene():
     area("Fill", (1.4, -0.6, 0.9), 1.5, 4, (0.95, 0.97, 1.0))
     area("Top", (0.0, 0.0, 2.0), 2.0, 8)
     area("Rim", (-1.2, -1.2, 0.8), 0.8, 8)
+    # long thin strip lights: the bright lines along the edges seen in product photos
+    area("StripL", (-0.3, 0.9, 0.9), 2.0, 10, size_y=0.08)
+    area("StripR", (0.5, -0.9, 1.1), 2.0, 8, size_y=0.08)
     cam_data = bpy.data.cameras.new("Camera")
     cam = bpy.data.objects.new("Camera", cam_data)
     scene.collection.objects.link(cam)
@@ -719,11 +805,11 @@ def orbit(target, dist, az, el):
 
 # name, target (m), distance, azimuth, elevation (deg), focal length, f-stop, square size
 SHOTS = [
-    ("photo_match", (0.05, 0.0, 0.14), 0.98, 112.0, 34.0, 42, None, None),
+    ("photo_match", (0.05, 0.0, 0.16), 1.02, 112.0, 34.0, 42, None, None),
     ("hero", (0.08, 0.0, 0.14), 1.35, -38.0, 22.0, 55, None, None),
     ("side", (0.05, 0.0, 0.17), 2.6, -90.0, 0.0, 85, None, None),
     ("top", (0.06, 0.0, 0.0), 2.6, -90.0, 89.0, 85, None, None),
-    ("head_closeup", (0.41, 0.0, 0.37), 0.55, 140.0, 30.0, 70, 8.0, None),
+    ("head_closeup", (0.43, 0.0, 0.39), 0.55, 140.0, 30.0, 70, 8.0, None),
     ("rear_closeup", (-0.27, 0.0, 0.08), 0.6, -150.0, 28.0, 70, 8.0, None),
 ]
 
